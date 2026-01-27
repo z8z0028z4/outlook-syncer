@@ -24,11 +24,21 @@ This application monitors your Outlook for new emails and converts them into Mar
     -   **Output Directory**: Select where your Obsidian markdown files should go.
     -   **PST File Path**: (Optional) Select your specific PST file if needed.
     -   **Mode**:
+    -   **Mode**:
         -   **Real-time**: Best for background running. Updates immediately when email arrives.
         -   **Daily Schedule**: Runs a scan once a day at the specified time (e.g., 09:00).
 3.  Click **Start Monitoring**.
 4.  **Minimize to Tray**: Click the **X** (Close) button. The app will keep running in the background and show an icon in the system tray.
     -   Right-click the tray icon to **Show** (Restore) or **Quit** (Exit completely).
+
+## Dynamic Mirror Mode
+Switch to the **Dynamic Mirror** tab to use deep synchronization:
+1.  **Local Mirror Root Path**: Select an empty folder (e.g., in your Obsidian vault).
+2.  **Outlook Account Email**: Enter your email address (e.g., `you@company.com`) which acts as the root folder name in Outlook.
+3.  Click **Sync Now** to do a one-time sync.
+4.  **Auto-Sync**: Click **Start Auto-Sync (Every 5 mins)** to keep folders in sync automatically in the background.
+    -   Ideal for monitoring folder moves and deletes.
+    -   Runs every 5 minutes while the app is open (or in tray).
 
 ## Notes
 -   The configuration is saved to `config.json` automatically.

@@ -4,6 +4,9 @@ import re
 import json
 import time
 import threading
+import gc
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext
 from tkinter import ttk
@@ -11,6 +14,11 @@ from datetime import datetime
 import pythoncom
 import pystray
 from PIL import Image, ImageDraw
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 # --- Constants ---
 CONFIG_FILE = "config.json"
@@ -284,9 +292,18 @@ class OutlookMonitorCore:
 # --- Core Logic: Dynamic Mirror ---
 
 class MirrorCore:
+    SYNC_INTERVAL_SECONDS = 300
+    STOP_JOIN_TIMEOUT_SECONDS = 5
+    MAPI_HEALTH_TIMEOUT_SECONDS = 20
+
     def __init__(self, log_callback=None):
         self.log_callback = log_callback
         self.stop_event = threading.Event()
+        self.sync_lock = threading.Lock()
+        self.state_lock = threading.Lock()
+        self.auto_thread = None
+        self.sync_thread = None
+        self.sync_cycle = 0
 
     def log(self, message):
         timestamp = datetime.now().strftime("%H:%M:%S")
@@ -295,155 +312,441 @@ class MirrorCore:
         if self.log_callback:
             self.log_callback(msg)
 
+    def is_auto_sync_running(self):
+        with self.state_lock:
+            return self.auto_thread is not None and self.auto_thread.is_alive()
+
+    def _stop_requested(self, stop_event=None):
+        event = stop_event or self.stop_event
+        return event.is_set()
+
+    def _next_sync_cycle(self):
+        with self.state_lock:
+            self.sync_cycle += 1
+            return self.sync_cycle
+
+    def get_resource_snapshot(self):
+        if not psutil:
+            return None
+
+        try:
+            process = psutil.Process(os.getpid())
+            return {
+                "handles": process.num_handles() if hasattr(process, "num_handles") else None,
+                "memory_mb": process.memory_info().rss / (1024 * 1024),
+                "threads": process.num_threads(),
+            }
+        except Exception as e:
+            return {"error": str(e)}
+
+    def format_resource_snapshot(self, snapshot):
+        if not snapshot:
+            return "unavailable"
+        if "error" in snapshot:
+            return f"error={snapshot['error']}"
+
+        handles = snapshot.get("handles")
+        handles_text = "n/a" if handles is None else str(handles)
+        return (
+            f"handles={handles_text}, "
+            f"memory={snapshot['memory_mb']:.1f}MB, "
+            f"threads={snapshot['threads']}"
+        )
+
+    def log_resource_snapshot(self, label, cycle_id, snapshot=None):
+        snapshot = snapshot if snapshot is not None else self.get_resource_snapshot()
+        self.log(f"Resource snapshot [{label}] cycle={cycle_id}: {self.format_resource_snapshot(snapshot)}")
+        return snapshot
+
+    def _python_executable_for_probe(self):
+        exe = sys.executable
+        if exe.lower().endswith("pythonw.exe"):
+            python_exe = os.path.join(os.path.dirname(exe), "python.exe")
+            if os.path.exists(python_exe):
+                return python_exe
+        return exe
+
+    def _hidden_subprocess_options(self):
+        if os.name != "nt":
+            return {}
+
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
+        return {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            "startupinfo": startupinfo,
+        }
+
+    def check_mapi_health(self):
+        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quick_test.py")
+        if not os.path.exists(script_path):
+            self.log("MAPI health check skipped: quick_test.py not found.")
+            return True
+
+        self.log("MAPI health check starting...")
+        started_at = time.time()
+        try:
+            result = subprocess.run(
+                [self._python_executable_for_probe(), script_path],
+                cwd=os.path.dirname(script_path),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                timeout=self.MAPI_HEALTH_TIMEOUT_SECONDS,
+                **self._hidden_subprocess_options(),
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = time.time() - started_at
+            self.log(f"MAPI health check timed out after {elapsed:.1f}s; Outlook COM is not responding.")
+            return False
+        except Exception as e:
+            self.log(f"MAPI health check failed to run: {e}")
+            return False
+
+        elapsed = time.time() - started_at
+        output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
+        last_line = output.splitlines()[-1] if output else "No output"
+        if result.returncode == 0:
+            self.log(f"MAPI health check OK in {elapsed:.1f}s: {last_line}")
+            return True
+
+        self.log(f"MAPI health check failed in {elapsed:.1f}s (exit {result.returncode}): {last_line}")
+        return False
+
     def sync_once(self, config):
         local_root = config.get("mirror_local_path")
         account_email = config.get("mirror_account_email")
 
         if not local_root or not account_email:
             self.log("Error: Missing configuration (Local Path or Account Email).")
-            return
+            return False
 
-        threading.Thread(target=self._run_sync, args=(local_root, account_email)).start()
+        with self.state_lock:
+            if self.sync_thread and self.sync_thread.is_alive():
+                self.log("Sync already running; skipping manual sync.")
+                return False
+
+            stop_event = threading.Event()
+            self.sync_thread = threading.Thread(
+                target=self._run_sync,
+                args=(local_root, account_email, stop_event),
+                daemon=True,
+            )
+            self.sync_thread.start()
+
+        return True
 
     def start_auto_sync(self, config):
-        self.stop_event.clear()
         local_root = config.get("mirror_local_path")
         account_email = config.get("mirror_account_email")
 
         if not local_root or not account_email:
             self.log("Error: Missing configuration.")
-            return
+            return False
+
+        with self.state_lock:
+            if self.auto_thread and self.auto_thread.is_alive():
+                self.log("Auto-Sync already running.")
+                return False
+
+            self.stop_event = threading.Event()
+            self.auto_thread = threading.Thread(
+                target=self._run_auto_sync_loop,
+                args=(local_root, account_email, self.stop_event),
+                daemon=True,
+            )
+            self.auto_thread.start()
 
         self.log("Auto-Sync started (Every 5 mins)")
-        threading.Thread(target=self._run_auto_sync_loop, args=(local_root, account_email)).start()
+        return True
 
     def stop_auto_sync(self):
-        self.stop_event.set()
+        with self.state_lock:
+            thread = self.auto_thread
+            stop_event = self.stop_event
+
+        if not thread or not thread.is_alive():
+            stop_event.set()
+            self.log("Auto-Sync is not running.")
+            return True
+
+        stop_event.set()
         self.log("Auto-Sync stopping...")
 
-    def _run_auto_sync_loop(self, local_root, account_email):
-        while not self.stop_event.is_set():
-            self._run_sync(local_root, account_email)
-            
-            # Wait 5 minutes (300 seconds), checking stop_event frequently
-            for _ in range(300):
-                if self.stop_event.is_set(): break
-                time.sleep(1)
-        self.log("Auto-Sync stopped.")
+        if thread is not threading.current_thread():
+            thread.join(timeout=self.STOP_JOIN_TIMEOUT_SECONDS)
 
-    def _run_sync(self, local_root, account_email):
+        if thread.is_alive():
+            self.log("Auto-Sync is still stopping; waiting for current Outlook sync to release resources.")
+            return False
+
+        with self.state_lock:
+            if self.auto_thread is thread:
+                self.auto_thread = None
+        return True
+
+    def _run_auto_sync_loop(self, local_root, account_email, stop_event):
         try:
-            pythoncom.CoInitialize()
-            outlook = win32com.client.Dispatch("Outlook.Application").GetNamespace("MAPI")
-            
-            # Find Account Folder
-            root_folder = None
-            for folder in outlook.Folders:
-                if folder.Name == account_email:
-                    root_folder = folder
-                    break
-            
-            if not root_folder:
-                self.log(f"Account '{account_email}' not found.")
-                return
+            while not stop_event.is_set():
+                self._run_sync(local_root, account_email, stop_event)
 
-            self.log(f"Syncing...")
-            
-            # Sync root folders (recursive)
-            self.process_outlook_folder(root_folder, local_root)
-            
-            self.log("Sync completed.")
+                for _ in range(self.SYNC_INTERVAL_SECONDS):
+                    if stop_event.is_set():
+                        break
+                    time.sleep(1)
+        finally:
+            self.log("Auto-Sync stopped.")
+            with self.state_lock:
+                if self.auto_thread is threading.current_thread():
+                    self.auto_thread = None
+
+    def _run_sync(self, local_root, account_email, stop_event=None):
+        if not self.sync_lock.acquire(blocking=False):
+            self.log("Sync already running; skipping this cycle.")
+            return False
+
+        try:
+            return self._run_sync_body(local_root, account_email, stop_event or threading.Event())
+        finally:
+            self.sync_lock.release()
+
+    def _run_sync_body(self, local_root, account_email, stop_event):
+        outlook_app = None
+        namespace = None
+        root_folder = None
+        folder = None
+        co_initialized = False
+        started_at = time.time()
+        cycle_id = self._next_sync_cycle()
+        before_snapshot = self.log_resource_snapshot("before sync", cycle_id)
+
+        try:
+            if not self.check_mapi_health():
+                self.log("Sync skipped because Outlook/MAPI is not healthy.")
+                return False
+
+            pythoncom.CoInitialize()
+            co_initialized = True
+
+            outlook_app = win32com.client.Dispatch("Outlook.Application")
+            namespace = outlook_app.GetNamespace("MAPI")
+
+            for i in range(1, namespace.Folders.Count + 1):
+                folder = None
+                try:
+                    folder = namespace.Folders.Item(i)
+                    if folder.Name == account_email:
+                        root_folder = folder
+                        folder = None
+                        break
+                finally:
+                    folder = None
+
+            if stop_event.is_set():
+                self.log("Sync cancelled before folder processing.")
+                return False
+
+            if root_folder:
+                self.log(f"Starting deep sync for {account_email}...")
+                folder_success = self.process_outlook_folder(root_folder, local_root, namespace, stop_event)
+                if stop_event.is_set():
+                    self.log("Sync stopped before completion.")
+                    return False
+                if folder_success:
+                    self.log("Sync completed.")
+                else:
+                    self.log("Sync completed with errors.")
+                return folder_success
+
+            self.log(f"Account '{account_email}' not found.")
+            return False
         except Exception as e:
             self.log(f"Sync Error: {e}")
+            return False
+        finally:
+            elapsed = time.time() - started_at
+            root_folder = None
+            folder = None
+            namespace = None
+            outlook_app = None
+            gc.collect()
+            if co_initialized:
+                pythoncom.CoUninitialize()
+            after_snapshot = self.log_resource_snapshot("after release", cycle_id)
+            if before_snapshot and after_snapshot and "error" not in before_snapshot and "error" not in after_snapshot:
+                before_handles = before_snapshot.get("handles")
+                after_handles = after_snapshot.get("handles")
+                handle_delta = "n/a"
+                if before_handles is not None and after_handles is not None:
+                    handle_delta = f"{after_handles - before_handles:+d}"
+                memory_delta = after_snapshot["memory_mb"] - before_snapshot["memory_mb"]
+                thread_delta = after_snapshot["threads"] - before_snapshot["threads"]
+                self.log(
+                    "Resource delta "
+                    f"cycle={cycle_id}: handles={handle_delta}, "
+                    f"memory={memory_delta:+.1f}MB, threads={thread_delta:+d}"
+                )
+            self.log(f"Sync resources released after {elapsed:.1f}s.")
 
-    def process_outlook_folder(self, outlook_folder, local_parent_path):
-        if self.stop_event.is_set(): return
-        
-        # Create local folder matching Outlook folder name
-        # Sanitizing folder name
+    def save_single_item(self, item, folder_name, file_path, current_local_path):
+        attachments = None
+        try:
+            subject = getattr(item, "Subject", "No Subject")
+            received = getattr(item, "ReceivedTime", "Unknown")
+            sender = getattr(item, "SenderName", "Unknown")
+            body = getattr(item, "Body", "")
+
+            content = f"---\nsubject: {subject}\nfolder: {folder_name}\nfrom: {sender}\nreceived: {received}\n---\n\n{body}"
+
+            attachments_content = ""
+            attachments = getattr(item, "Attachments", None)
+            if attachments and attachments.Count > 0:
+                attach_dir = os.path.join(current_local_path, "attachments")
+                if not os.path.exists(attach_dir):
+                    os.makedirs(attach_dir)
+
+                attachments_list = []
+                for i in range(1, attachments.Count + 1):
+                    attachment = None
+                    try:
+                        attachment = attachments.Item(i)
+                        filename = clean_filename(attachment.FileName)
+
+                        save_path = os.path.join(attach_dir, filename)
+                        base, ext = os.path.splitext(filename)
+                        counter = 1
+                        while os.path.exists(save_path):
+                            filename = f"{base}_{counter}{ext}"
+                            save_path = os.path.join(attach_dir, filename)
+                            counter += 1
+
+                        attachment.SaveAsFile(save_path)
+                        attachments_list.append(f"- [{filename}](attachments/{filename})")
+                    except Exception as e:
+                        self.log(f"Error saving attachment: {e}")
+                    finally:
+                        attachment = None
+
+                if attachments_list:
+                    attachments_content = "\n\n## Attachments\n" + "\n".join(attachments_list)
+
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(content + attachments_content)
+
+            safe_folder_name = clean_filename(folder_name)
+            self.log(f"Synced: {safe_folder_name}/{subject[:20]}...")
+        except Exception as e:
+            self.log(f"Error writing item: {e}")
+        finally:
+            attachments = None
+            gc.collect()
+
+    def process_outlook_folder(self, outlook_folder, local_parent_path, namespace=None, stop_event=None):
+        if self._stop_requested(stop_event):
+            return False
+
         safe_name = clean_filename(outlook_folder.Name)
         current_local_path = os.path.join(local_parent_path, safe_name)
-        
+
         if not os.path.exists(current_local_path):
             os.makedirs(current_local_path)
 
-        # 1. Map Remote Items (EntryID -> Item)
-        remote_items = {}
+        remote_entry_ids = set()
+        items_to_sync = []
+        items = None
+        had_errors = False
+
         try:
             items = outlook_folder.Items
-            for item in items:
-                if self.stop_event.is_set(): return
+            item_count = items.Count
+
+            for i in range(1, item_count + 1):
+                if self._stop_requested(stop_event):
+                    break
+
+                item = None
                 try:
-                    remote_items[item.EntryID] = item
-                except: pass # Skip items without EntryID
-        except: pass
+                    item = items.Item(i)
+                    eid = item.EntryID
+                    remote_entry_ids.add(eid)
 
-        # 2. Check Local Files (Clean up)
-        for filename in os.listdir(current_local_path):
-            if filename.endswith(".md"):
-                entry_id = filename[:-3] # Remove .md
-                if entry_id not in remote_items:
-                    # Exists locally but not in remote -> Delete
-                    try:
-                        os.remove(os.path.join(current_local_path, filename))
-                        self.log(f"Deleted (Synced): {safe_name}/{filename[:10]}...")
-                    except Exception as e:
-                        self.log(f"Error deleting {filename}: {e}")
+                    file_path = os.path.join(current_local_path, f"{eid}.md")
+                    if not os.path.exists(file_path):
+                        items_to_sync.append(eid)
+                except Exception:
+                    had_errors = True
+                    continue
+                finally:
+                    item = None
 
-        # 3. Import New/Updated Items
-        for entry_id, item in remote_items.items():
-            if self.stop_event.is_set(): return
-            file_path = os.path.join(current_local_path, f"{entry_id}.md")
-            if not os.path.exists(file_path):
+                if i % 50 == 0:
+                    gc.collect()
+        except Exception as e:
+            had_errors = True
+            self.log(f"Error reading items: {e}")
+        finally:
+            items = None
+            gc.collect()
+
+        if items_to_sync and namespace:
+            for eid in items_to_sync:
+                if self._stop_requested(stop_event):
+                    break
+
+                item = None
                 try:
-                    # Write MD
-                    subject = getattr(item, "Subject", "No Subject")
-                    received = getattr(item, "ReceivedTime", "Unknown")
-                    sender = getattr(item, "SenderName", "Unknown")
-                    body = getattr(item, "Body", "")
-                    
-                    content = f"---\nsubject: {subject}\nfolder: {outlook_folder.Name}\nfrom: {sender}\nreceived: {received}\n---\n\n{body}"
-                    
-                    # --- Attachment Handling (Mirror) ---
-                    attachments_content = ""
-                    if item.Attachments.Count > 0:
-                        attach_dir = os.path.join(current_local_path, "attachments")
-                        if not os.path.exists(attach_dir):
-                            os.makedirs(attach_dir)
-                        
-                        attachments_list = []
-                        for i in range(1, item.Attachments.Count + 1):
-                            try:
-                                attachment = item.Attachments.Item(i)
-                                filename = clean_filename(attachment.FileName)
-                                
-                                # Collision handling
-                                save_path = os.path.join(attach_dir, filename)
-                                base, ext = os.path.splitext(filename)
-                                counter = 1
-                                while os.path.exists(save_path):
-                                    filename = f"{base}_{counter}{ext}"
-                                    save_path = os.path.join(attach_dir, filename)
-                                    counter += 1
-                                
-                                attachment.SaveAsFile(save_path)
-                                attachments_list.append(f"- [{filename}](attachments/{filename})")
-                            except Exception as e:
-                                self.log(f"Error saving attachment: {e}")
-                        
-                        if attachments_list:
-                            attachments_content = "\n\n## Attachments\n" + "\n".join(attachments_list)
-
-                    with open(file_path, "w", encoding="utf-8") as f:
-                        f.write(content + attachments_content)
-                    self.log(f"Synced: {safe_name}/{subject[:20]}...")
+                    item = namespace.GetItemFromID(eid)
+                    file_path = os.path.join(current_local_path, f"{eid}.md")
+                    self.save_single_item(item, outlook_folder.Name, file_path, current_local_path)
                 except Exception as e:
-                    self.log(f"Error writing item: {e}")
+                    had_errors = True
+                    self.log(f"Error syncing item: {e}")
+                finally:
+                    item = None
+                    gc.collect()
 
-        # 4. Recurse Subfolders
-        for sub_folder in outlook_folder.Folders:
-            if self.stop_event.is_set(): return
-            self.process_outlook_folder(sub_folder, current_local_path)
+        try:
+            for filename in os.listdir(current_local_path):
+                if filename.endswith(".md"):
+                    entry_id = filename[:-3]
+                    if entry_id not in remote_entry_ids:
+                        try:
+                            os.remove(os.path.join(current_local_path, filename))
+                            self.log(f"Deleted: {safe_name}/{filename[:10]}...")
+                        except Exception as e:
+                            had_errors = True
+                            self.log(f"Error deleting {filename}: {e}")
+        except Exception as e:
+            had_errors = True
+            self.log(f"Error cleaning local files: {e}")
+
+        folders = None
+        try:
+            folders = outlook_folder.Folders
+            folder_count = folders.Count
+
+            for i in range(1, folder_count + 1):
+                if self._stop_requested(stop_event):
+                    break
+
+                sub_folder = None
+                try:
+                    sub_folder = folders.Item(i)
+                    if not self.process_outlook_folder(sub_folder, current_local_path, namespace, stop_event):
+                        had_errors = True
+                finally:
+                    sub_folder = None
+                    gc.collect()
+        except Exception as e:
+            had_errors = True
+            self.log(f"Error reading subfolders: {e}")
+        finally:
+            folders = None
+            gc.collect()
+
+        return not had_errors and not self._stop_requested(stop_event)
 
 # --- GUI ---
 
@@ -667,13 +970,25 @@ class App:
             self.config = cfg
             self.monitor_core.save_config(self.config)
 
-            self.mirror_core.start_auto_sync(self.config)
+            if not self.mirror_core.start_auto_sync(self.config):
+                return
             self.mirror_running = True
             self.btn_mirror_auto.config(text="Stop Auto-Sync", bg="#ffcccc")
         else:
-            self.mirror_core.stop_auto_sync()
-            self.mirror_running = False
-            self.btn_mirror_auto.config(text="Start Auto-Sync (Every 5 mins)", bg="#dddddd")
+            if self.mirror_core.stop_auto_sync():
+                self.mirror_running = False
+                self.btn_mirror_auto.config(text="Start Auto-Sync (Every 5 mins)", bg="#dddddd")
+            else:
+                self.btn_mirror_auto.config(text="Stopping Auto-Sync...", bg="#ffe0cc")
+                self.root.after(1000, self.refresh_mirror_auto_button)
+
+    def refresh_mirror_auto_button(self):
+        if self.mirror_core.is_auto_sync_running():
+            self.root.after(1000, self.refresh_mirror_auto_button)
+            return
+
+        self.mirror_running = False
+        self.btn_mirror_auto.config(text="Start Auto-Sync (Every 5 mins)", bg="#dddddd")
 
     # --- Tray Logic ---
     def hide_window(self):
